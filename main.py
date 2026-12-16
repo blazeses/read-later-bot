@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import signal
 import sys
 import os
@@ -98,8 +99,13 @@ async def main():
         log.critical("BOT_TOKEN is not configured! Please provide BOT_TOKEN in .env or environment variables.")
         return
 
-    # 0. Start healthcheck server if PORT is provided (Render / cloud web service)
-    await start_dummy_healthcheck()
+    webhook_base = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    port_str = os.environ.get("PORT")
+    use_webhook = bool(webhook_base and port_str)
+
+    # 0. Start healthcheck server in polling mode if PORT is provided
+    if not use_webhook:
+        await start_dummy_healthcheck()
 
     # 1. Initialize DB and Vector Collections
     try:
@@ -163,30 +169,63 @@ async def main():
     except Exception as cmd_err:
         log.warning(f"Failed to set bot commands: {cmd_err}")
 
-    log.info("Bot started successfully. Waiting for messages...")
-
-    # Optional dummy HTTP server for cloud platforms (Hugging Face Spaces, Koyeb, Render)
-    async def run_health_server():
-        import os
-        port = int(os.getenv("PORT", "7860"))
-        try:
-            async def handle_client(reader, writer):
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nBot is running")
-                await writer.drain()
-                writer.close()
-            server = await asyncio.start_server(handle_client, "0.0.0.0", port)
-            log.info(f"Health-check HTTP server listening on port {port}")
-            async with server:
-                await server.serve_forever()
-        except Exception as e:
-            log.debug(f"Health server skipped or port in use: {e}")
-
-    asyncio.create_task(run_health_server())
+    allowed_updates = dp.resolve_used_update_types()
+    runner = None
 
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        if use_webhook:
+            from aiohttp import web
+            from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+            webhook_path = "/webhook"
+            webhook_url = f"{webhook_base}{webhook_path}"
+            webhook_secret = hashlib.sha256(settings.BOT_TOKEN.encode()).hexdigest()[:32]
+
+            app = web.Application()
+
+            async def handle_ping(request):
+                return web.Response(text="OK - Read Later Bot is running (webhook)")
+
+            app.router.add_get("/", handle_ping)
+            app.router.add_get("/health", handle_ping)
+            app.router.add_get("/ping", handle_ping)
+
+            SimpleRequestHandler(
+                dispatcher=dp,
+                bot=bot,
+                secret_token=webhook_secret,
+            ).register(app, path=webhook_path)
+            setup_application(app, dp, bot=bot)
+
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", int(port_str))
+            await site.start()
+
+            await bot.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret,
+                allowed_updates=allowed_updates,
+                drop_pending_updates=False,
+            )
+            log.info(f"Bot started in WEBHOOK mode on port {port_str}: {webhook_url}")
+
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, stop_event.set)
+                except NotImplementedError:
+                    pass
+            await stop_event.wait()
+        else:
+            log.info("Bot started in POLLING mode. Waiting for messages...")
+            await bot.delete_webhook(drop_pending_updates=False)
+            await dp.start_polling(bot, allowed_updates=allowed_updates)
     finally:
         log.info("Shutting down bot and background services...")
+        if runner is not None:
+            await runner.cleanup()
         await ingest_service.stop()
         digest_scheduler.stop()
         reminder_scheduler.stop()
