@@ -25,7 +25,7 @@ class ReminderScheduler:
         self.bot = bot
         self._task: Optional[asyncio.Task] = None
         self._running = False
-        self._check_interval = 30  # seconds
+        self._check_interval = 900  # 15 minutes (allows serverless DBs like Neon to auto-suspend)
 
     def start(self):
         if self._running:
