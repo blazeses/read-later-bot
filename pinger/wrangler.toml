@@ -4,3 +4,4 @@ compatibility_date = "2026-12-01"
 
 [triggers]
 crons = ["*/12 * * * *"]
+# Trigger Cloudflare Workers build
